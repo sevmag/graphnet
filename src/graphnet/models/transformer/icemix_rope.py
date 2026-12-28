@@ -126,8 +126,8 @@ class DeepIceRope(GNN):
                 vector the task head reads. `"cls"` prepends a learned
                 token, which carries no coordinates and is not rotated, and
                 returns its output; `"mean"` averages the pulses and runs no
-                extra token. As on `DeepIce`, the `cls_token` parameter
-                exists either way, so a checkpoint loads under both.
+                extra token. The `cls_token` parameter exists either way, so
+                a checkpoint loads under both.
             rope_per_head: Spread each axis's band over the heads: the band
                 is sampled at `n_heads` times as many frequencies and head
                 `h` takes every `n_heads`-th one from the `h`-th on. Every

@@ -144,10 +144,10 @@ class DeepIce(GNN):
             pooling: How the per-pulse embeddings become the one event
                 vector the task head reads. `"cls"` prepends a learned token
                 to the plain blocks and returns its output; `"mean"` averages
-                the real pulses and runs no extra token. The `cls_token`
-                parameter exists either way, so a checkpoint loads under both
-                settings -- but under `"mean"` it receives no gradient, which
-                DDP rejects without `find_unused_parameters=True`.
+                the real pulses and runs no extra token, so the model then
+                has no `cls_token` parameter. A state dict that carries one
+                still loads under `"mean"`, with the token ignored; one
+                without it does not load under `"cls"`.
             fourier_mlp_dim: Hidden width of the projection that turns the
                 concatenated sinusoidal features into `hidden_dim`. Unset, it
                 is the concatenation's own width, which makes that one square
@@ -260,7 +260,13 @@ class DeepIce(GNN):
                 for _ in range(depth_rel)
             ]
         )
-        self.cls_token = nn.Linear(hidden_dim, 1, bias=False)
+        if pooling not in ("cls", "mean"):
+            raise ValueError(
+                f"pooling must be 'cls' or 'mean', got {pooling!r}"
+            )
+        self.pooling = pooling
+        if pooling == "cls":
+            self.cls_token = nn.Linear(hidden_dim, 1, bias=False)
         self.blocks = nn.ModuleList(
             [
                 Block(
@@ -274,11 +280,6 @@ class DeepIce(GNN):
                 for i in range(depth)
             ]
         )
-        if pooling not in ("cls", "mean"):
-            raise ValueError(
-                f"pooling must be 'cls' or 'mean', got {pooling!r}"
-            )
-        self.pooling = pooling
         self.n_rel = n_rel
         self.rel_attention = rel_attention
         self.q_tile = q_tile
@@ -318,8 +319,36 @@ class DeepIce(GNN):
 
     @torch.jit.ignore
     def no_weight_decay(self) -> Set:
-        """cls_tocken should not be subject to weight decay during training."""
-        return {"cls_token"}
+        """Name the parameters weight decay should skip: the class token."""
+        return {"cls_token"} if self.pooling == "cls" else set()
+
+    def _load_from_state_dict(
+        self,
+        state_dict: Dict[str, Any],
+        prefix: str,
+        local_metadata: Dict[str, Any],
+        strict: bool,
+        missing_keys: List[str],
+        unexpected_keys: List[str],
+        error_msgs: List[str],
+    ) -> None:
+        """Load this module's entries, ignoring a class token it lacks.
+
+        A state dict written by a model pooled by `"cls"` carries the
+        token. Under mean pooling it has no counterpart here, and strict
+        loading would reject an otherwise complete set of weights.
+        """
+        if self.pooling == "mean":
+            state_dict.pop(prefix + "cls_token.weight", None)
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
 
     @staticmethod
     def _additive_mask(keep: Tensor, dtype: torch.dtype) -> Tensor:
