@@ -51,13 +51,56 @@ def test_rejects_unknown_pooling() -> None:
         _model(pooling="attention")
 
 
-def test_state_dict_is_interchangeable() -> None:
-    """Either pooling loads the other's weights, so a checkpoint transfers."""
+def test_mean_pooling_has_no_class_token() -> None:
+    """Mean pooling builds no token, so every parameter is trained.
+
+    A parameter that never receives a gradient is still decayed by the
+    optimizer, and distributed training rejects it.
+    """
     cls_model, mean_model = _model(pooling="cls"), _model(pooling="mean")
-    assert set(cls_model.state_dict()) == set(mean_model.state_dict())
-    assert "cls_token.weight" in mean_model.state_dict()
-    mean_model.load_state_dict(cls_model.state_dict())
-    cls_model.load_state_dict(mean_model.state_dict())
+    cls_keys = set(cls_model.state_dict())
+    mean_keys = set(mean_model.state_dict())
+    assert cls_keys - mean_keys == {"cls_token.weight"}
+    assert mean_keys <= cls_keys
+    assert cls_model.no_weight_decay() == {"cls_token"}
+    assert mean_model.no_weight_decay() == set()
+    mean_model.train()
+    mean_model(_synth_batch()).sum().backward()
+    assert all(p.grad is not None for p in mean_model.parameters())
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_mean_pooling_loads_a_cls_state_dict(nested: bool) -> None:
+    """A state dict that carries the token loads strictly without it.
+
+    Nested, the model is a submodule and its keys carry the parent's
+    prefix, as in the checkpoint of a full model.
+    """
+    cls_model, mean_model = _model(pooling="cls"), _model(pooling="mean")
+    with torch.no_grad():
+        for p in cls_model.parameters():
+            p.add_(1.0)
+    source: torch.nn.Module = cls_model
+    target: torch.nn.Module = mean_model
+    if nested:
+        source = torch.nn.ModuleDict({"backbone": cls_model})
+        target = torch.nn.ModuleDict({"backbone": mean_model})
+    state = source.state_dict()
+    target.load_state_dict(state)
+    assert any(k.endswith("cls_token.weight") for k in state)
+    loaded = mean_model.state_dict()
+    assert all(
+        torch.equal(v, loaded[k])
+        for k, v in cls_model.state_dict().items()
+        if k != "cls_token.weight"
+    )
+
+
+def test_cls_pooling_needs_its_token() -> None:
+    """A state dict without the token is incomplete under CLS pooling."""
+    cls_model, mean_model = _model(pooling="cls"), _model(pooling="mean")
+    with pytest.raises(RuntimeError, match="cls_token"):
+        cls_model.load_state_dict(mean_model.state_dict())
 
 
 def test_mean_pool_matches_per_event_mean() -> None:
@@ -115,16 +158,3 @@ def test_mean_pool_is_permutation_invariant() -> None:
     )
     with torch.no_grad():
         assert torch.allclose(model(batch), model(shuffled), atol=1e-10)
-
-
-def test_cls_token_is_unused_under_mean_pooling() -> None:
-    """Mean pooling leaves `cls_token` gradient-less.
-
-    Distributed training rejects a parameter that never receives a
-    gradient unless it is told to expect one, so this is a constraint on
-    the run rather than an implementation detail.
-    """
-    model = _model(pooling="mean").train()
-    model(_synth_batch()).sum().backward()
-    ungradded = [n for n, p in model.named_parameters() if p.grad is None]
-    assert ungradded == ["cls_token.weight"]
