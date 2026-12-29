@@ -74,6 +74,7 @@ class DeepIce(GNN):
         fourier_mlp_dim: Optional[int] = None,
         fourier_kwargs: Optional[Dict[str, Any]] = None,
         spacetime_features: Optional[Sequence[str]] = None,
+        unpadded: bool = False,
     ):
         """Construct `DeepIce`.
 
@@ -182,6 +183,12 @@ class DeepIce(GNN):
                 that order, resolved against `input_feature_names`: the
                 columns the spacetime bias takes its interval from. Unset,
                 they are columns 0-3.
+            unpadded: Run the whole model on packed sequences, so nothing is
+                padded to the batch maximum and event length is unbounded --
+                `max_pulses` can be dropped rather than raised. Requires the
+                fused relative attention, the only path that takes sequence
+                boundaries instead of a mask, and mean pooling, the only
+                readout defined without a prepended token.
         """
         if rel_attention not in ("dense", "tiled", "flash"):
             raise ValueError(
@@ -310,6 +317,14 @@ class DeepIce(GNN):
                 for i in range(depth)
             ]
         )
+        if unpadded and (rel_attention != "flash" or pooling != "mean"):
+            raise ValueError(
+                "unpadded needs rel_attention='flash' and pooling='mean'; "
+                f"got {rel_attention!r} and {pooling!r}"
+            )
+        if unpadded and include_dynedge:
+            raise ValueError("unpadded cannot pad a DynEdge feature block")
+        self.unpadded = unpadded
         self.n_rel = n_rel
 
         if include_dynedge and dynedge_args is None:
@@ -486,6 +501,48 @@ class DeepIce(GNN):
                 rel_pos_bias = None
         return x
 
+    def _run_rel_blocks_packed(
+        self, x: Tensor, x0: Tensor, offsets: Tensor
+    ) -> Tensor:
+        """Apply the relative-attention stack to packed tokens.
+
+        `x` is `[T, D]` and `x0` the `[T, F]` pulses they were embedded
+        from, the events back to back with `offsets` (`[B + 1]`) between
+        them. Only the fused kernel has a packed form: a materialised bias
+        is a padded `[B, L, L, C]` tensor by construction.
+        """
+        if not self.sandwich:
+            return x
+        if self.rel_attention != "flash":
+            raise ValueError(
+                "packed relative blocks need rel_attention='flash', got "
+                f"{self.rel_attention!r}"
+            )
+        for i, blk in enumerate(self.sandwich):
+            x = blk.forward_flash_varlen(
+                x, x0, offsets, self.rel_pos, use_bias=i < self.n_rel
+            )
+        return x
+
+    def _forward_unpadded(self, data: Data) -> Tensor:
+        """Forward on packed sequences, padding nothing at any stage."""
+        cu = data.ptr
+        seq_length = cu.diff()
+        x0 = data.x
+        v = embed_pulses(
+            self.fourier_ext,
+            self.fourier_mlp,
+            torch.nested.nested_tensor_from_jagged(x0, cu),
+            seq_length,
+        ).values()
+        v = self._run_rel_blocks_packed(v, x0, cu)
+        x = self._blocks_fn(
+            torch.nested.nested_tensor_from_jagged(
+                v, cu, min_seqlen=1, max_seqlen=int(seq_length.max())
+            )
+        )
+        return self._mean_pool(x.values(), data.batch, seq_length)
+
     def _to_nested_with_cls(
         self, x: Tensor, batch_idx: Tensor, seq_length: Tensor
     ) -> Tensor:
@@ -570,6 +627,8 @@ class DeepIce(GNN):
 
     def forward(self, data: Data) -> Tensor:
         """Apply learnable forward pass."""
+        if self.unpadded:
+            return self._forward_unpadded(data)
         x0, mask, seq_length = array_to_sequence(
             data.x, data.batch, padding_value=0
         )

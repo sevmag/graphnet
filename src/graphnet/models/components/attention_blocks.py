@@ -636,6 +636,64 @@ class Block_rel(LightningModule):
             x = x + self.drop_path(self.gamma_2 * self.mlp(self.norm2(x)))
         return x
 
+    def forward_flash_varlen(
+        self,
+        x: Tensor,
+        feats: Tensor,
+        cu_seqlens: Tensor,
+        spacetime: "LightningModule",
+        use_bias: bool = True,
+    ) -> Tensor:
+        """`forward_flash` on packed sequences, with no padding anywhere.
+
+        `x` is `[T, D]` and `feats` `[T, F]`: the events back to back, as in
+        the values buffer of a jagged `NestedTensor`, with `cu_seqlens`
+        (`[B + 1]` token offsets) marking where each event starts. Nothing
+        is padded to a batch maximum, so a single long event costs its own
+        length rather than every other event's, and event length is
+        unbounded.
+
+        Normalisation, the MLP and the residual adds are per-token and run
+        on the buffer directly; only attention consults the boundaries.
+        """
+        # Heavy optional dependency (triton, GPU-only): imported on first
+        # use so CPU-only environments can still import this module.
+        from flash_spacetime import flash_spacetime_attention_varlen
+
+        attn = self.attn
+        xn = self.norm1(x)
+        # `[T, H * D]` to `[T, H, D]`: the head split of `Attention_rel`
+        # without the batch axis.
+        heads = [attn.num_heads, -1]
+        q = linear(xn, attn.proj_q.weight, attn.q_bias).unflatten(-1, heads)
+        k = linear(xn, attn.proj_k.weight, None).unflatten(-1, heads)
+        v = linear(xn, attn.proj_v.weight, attn.v_bias).unflatten(-1, heads)
+        if attn.q_norm is not None and attn.k_norm is not None:
+            # In the values' dtype again: under autocast the norm can hand
+            # back float32, and the kernel takes one dtype for all three.
+            q = attn.q_norm(q).to(v.dtype)
+            k = attn.k_norm(k).to(v.dtype)
+        out = flash_spacetime_attention_varlen(
+            q,
+            k,
+            v,
+            feats,
+            spacetime.projection.weight,
+            spacetime.projection.bias,
+            cu_seqlens,
+            scale=attn.scale,
+            use_attn_bias=use_bias and attn.use_attn_bias,
+            use_activation_bias=use_bias and attn.use_activation_bias,
+        )
+        out = attn.proj_drop(attn.proj(out.flatten(-2)))
+        if self.gamma_1 is None:
+            x = x + self.drop_path(out)
+            x = x + self.drop_path(self.mlp(self.norm2(x)))
+        else:
+            x = x + self.drop_path(self.gamma_1 * self.drop_path(out))
+            x = x + self.drop_path(self.gamma_2 * self.mlp(self.norm2(x)))
+        return x
+
 
 def apply_spacetime_rope(
     t: Tensor, cos: Tensor, sin: Tensor, num_heads: int, head_dim: int
