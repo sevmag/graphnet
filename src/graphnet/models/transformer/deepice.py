@@ -400,6 +400,29 @@ class DeepIce(GNN):
                 rel_pos_bias = None
         return x
 
+    def _run_rel_blocks_packed(
+        self, x: Tensor, x0: Tensor, offsets: Tensor
+    ) -> Tensor:
+        """Apply the relative-attention stack to packed tokens.
+
+        `x` is `[T, D]` and `x0` the `[T, F]` pulses they were embedded
+        from, the events back to back with `offsets` (`[B + 1]`) between
+        them. Only the fused kernel has a packed form: a materialised bias
+        is a padded `[B, L, L, C]` tensor by construction.
+        """
+        if not self.sandwich:
+            return x
+        if self.rel_attention != "flash":
+            raise ValueError(
+                "packed relative blocks need rel_attention='flash', got "
+                f"{self.rel_attention!r}"
+            )
+        for i, blk in enumerate(self.sandwich):
+            x = blk.forward_flash_varlen(
+                x, x0, offsets, self.rel_pos, use_bias=i < self.n_rel
+            )
+        return x
+
     def _to_nested_with_cls(
         self, x: Tensor, batch_idx: Tensor, seq_length: Tensor
     ) -> Tensor:
