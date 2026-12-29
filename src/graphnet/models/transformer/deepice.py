@@ -70,6 +70,7 @@ class DeepIce(GNN):
         fourier_mlp_dim: Optional[int] = None,
         fourier_kwargs: Optional[Dict[str, Any]] = None,
         spacetime_features: Optional[Sequence[str]] = None,
+        unpadded: bool = False,
     ):
         """Construct `DeepIce`.
 
@@ -163,6 +164,12 @@ class DeepIce(GNN):
                 that order, resolved against `input_feature_names`: the
                 columns the spacetime bias takes its interval from. Unset,
                 they are columns 0-3.
+            unpadded: Run the whole model on packed sequences, so nothing is
+                padded to the batch maximum and event length is unbounded --
+                `max_pulses` can be dropped rather than raised. Requires the
+                fused relative attention, the only path that takes sequence
+                boundaries instead of a mask, and mean pooling, the only
+                readout defined without a prepended token.
         """
         super().__init__(seq_length, hidden_dim)
         if rel_qk_norm and rel_attention == "flash":
@@ -280,6 +287,14 @@ class DeepIce(GNN):
                 for i in range(depth)
             ]
         )
+        if unpadded and (rel_attention != "flash" or pooling != "mean"):
+            raise ValueError(
+                "unpadded needs rel_attention='flash' and pooling='mean'; "
+                f"got {rel_attention!r} and {pooling!r}"
+            )
+        if unpadded and include_dynedge:
+            raise ValueError("unpadded cannot pad a DynEdge feature block")
+        self.unpadded = unpadded
         self.n_rel = n_rel
         self.rel_attention = rel_attention
         self.q_tile = q_tile
@@ -423,6 +438,25 @@ class DeepIce(GNN):
             )
         return x
 
+    def _forward_unpadded(self, data: Data) -> Tensor:
+        """Forward on packed sequences, padding nothing at any stage."""
+        cu = data.ptr
+        seq_length = cu.diff()
+        x0 = data.x
+        v = embed_pulses(
+            self.fourier_ext,
+            self.fourier_mlp,
+            torch.nested.nested_tensor_from_jagged(x0, cu),
+            seq_length,
+        ).values()
+        v = self._run_rel_blocks_packed(v, x0, cu)
+        x = self._blocks_fn(
+            torch.nested.nested_tensor_from_jagged(
+                v, cu, min_seqlen=1, max_seqlen=int(seq_length.max())
+            )
+        )
+        return self._mean_pool(x.values(), data.batch, seq_length)
+
     def _to_nested_with_cls(
         self, x: Tensor, batch_idx: Tensor, seq_length: Tensor
     ) -> Tensor:
@@ -507,6 +541,8 @@ class DeepIce(GNN):
 
     def forward(self, data: Data) -> Tensor:
         """Apply learnable forward pass."""
+        if self.unpadded:
+            return self._forward_unpadded(data)
         x0, mask, seq_length = array_to_sequence(
             data.x, data.batch, padding_value=0
         )
